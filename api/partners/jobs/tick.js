@@ -1,6 +1,7 @@
 import { json } from '../../_lib/db.js';
 import { refreshOperationalStatuses } from '../../_lib/parceiros.js';
 import { getParceirosSession } from '../../_lib/parceiros-auth.js';
+import { purgeRateLimits } from '../../_lib/rate-limit.js';
 
 function authorized(req) {
   const secret = process.env.PARTNERS_CRON_SECRET || process.env.CRON_SECRET;
@@ -22,6 +23,11 @@ export default async function handler(req, res) {
 
   try {
     const result = await refreshOperationalStatuses();
+    try {
+      await purgeRateLimits();
+    } catch (err) {
+      console.error('rate limit purge', err);
+    }
     return json(res, 200, { ok: true, ...result });
   } catch (err) {
     console.error('partners tick', err);

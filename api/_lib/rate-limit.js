@@ -15,36 +15,33 @@ export function clientIp(req) {
 export async function checkRateLimit(key, ip, { maxAttempts = 5, windowMs = 3600000 } = {}) {
   const sql = getSql();
   const ipHash = hashIp(ip);
+  const windowSeconds = Math.max(1, Math.round(windowMs / 1000));
+
+  // Uma única consulta atômica (antes eram 2: SELECT + UPDATE/INSERT).
+  // Reinicia a janela quando expirou; senão incrementa só até o limite.
   const rows = await sql`
-    SELECT submit_count, window_start FROM form_rate_limits
-    WHERE ip_hash = ${ipHash} AND slug = ${key}
-  `;
-
-  const windowStartLimit = Date.now() - windowMs;
-
-  if (rows[0]) {
-    const windowStart = new Date(rows[0].window_start).getTime();
-    if (windowStart < windowStartLimit) {
-      await sql`
-        UPDATE form_rate_limits
-        SET submit_count = 1, window_start = NOW()
-        WHERE ip_hash = ${ipHash} AND slug = ${key}
-      `;
-      return true;
-    }
-    if (rows[0].submit_count >= maxAttempts) return false;
-    await sql`
-      UPDATE form_rate_limits
-      SET submit_count = submit_count + 1
-      WHERE ip_hash = ${ipHash} AND slug = ${key}
-    `;
-    return true;
-  }
-
-  await sql`
-    INSERT INTO form_rate_limits (ip_hash, slug, submit_count, window_start)
+    INSERT INTO form_rate_limits AS r (ip_hash, slug, submit_count, window_start)
     VALUES (${ipHash}, ${key}, 1, NOW())
-    ON CONFLICT (ip_hash, slug) DO UPDATE SET submit_count = 1, window_start = NOW()
+    ON CONFLICT (ip_hash, slug) DO UPDATE SET
+      submit_count = CASE
+        WHEN r.window_start < NOW() - make_interval(secs => ${windowSeconds}) THEN 1
+        ELSE LEAST(r.submit_count + 1, ${maxAttempts} + 1)
+      END,
+      window_start = CASE
+        WHEN r.window_start < NOW() - make_interval(secs => ${windowSeconds}) THEN NOW()
+        ELSE r.window_start
+      END
+    RETURNING submit_count
   `;
-  return true;
+
+  return Number(rows[0]?.submit_count || 1) <= maxAttempts;
+}
+
+// Remove registros antigos (chamado pelo cron diário).
+export async function purgeRateLimits(olderThanHours = 48) {
+  const sql = getSql();
+  await sql`
+    DELETE FROM form_rate_limits
+    WHERE window_start < NOW() - make_interval(hours => ${olderThanHours})
+  `;
 }
